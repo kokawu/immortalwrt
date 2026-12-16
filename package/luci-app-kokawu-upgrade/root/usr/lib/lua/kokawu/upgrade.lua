@@ -5,6 +5,7 @@ local policy = require 'kokawu.upgrade_policy'
 local M = {}
 local work = '/tmp/kokawu-upgrade'
 local lock = '/tmp/kokawu-upgrade.lock'
+local handoff = lock .. '/handoff'
 local helper = '/usr/libexec/kokawu-upgrade-layout'
 local function need(ok, msg) if not ok then error(msg, 0) end end
 local function quote(s) return "'" .. tostring(s):gsub("'", "'\\''") .. "'" end
@@ -60,18 +61,20 @@ local function locked()
     local stat = fs.stat(lock)
     if not stat then return false end
     need(stat.type == 'dir' and not fs.readlink(lock), '更新锁目录异常')
+    -- procd can kill the worker long before stage2 opens the image.
+    -- This lock is on tmpfs: only a fresh boot ends a handoff.
+    if fs.stat(handoff) then return true end
     local pid = tonumber(fs.readfile(lock .. '/pid') or '')
     if pid and pid > 1 and (nixio.kill(pid, 0) or nixio.kill(-pid, 0)) then return true end
     -- Grace period covers mkdir -> fork -> child PID publication.
     if os.time() - stat.mtime < 10 then return true end
     unlock()
     state('error', '上次更新任务中断；请重新检查版本', {available = false})
-    fs.unlink(work .. '/firmware.img.gz')
+    -- Polling must never delete an image (another worker may already own it).
     return false
 end
 local function acquire()
-    locked()
-    need(fs.mkdir(lock, '700'), '已有更新任务正在运行，请勿重复操作')
+    need(not locked() and fs.mkdir(lock, '700'), '已有更新任务正在运行，请勿重复操作')
     need(fs.writefile(lock .. '/pid', tostring(nixio.getpid())), '无法创建任务锁')
 end
 local function download(url, path, size, seconds)
@@ -116,7 +119,7 @@ local function verify_image(image)
     need(execute(helper .. ' >' .. quote(work .. '/layout.log') .. ' 2>&1'), '实际磁盘与镜像分区布局不一致或无法识别；请手动升级')
     need(execute('/sbin/sysupgrade -T ' .. quote(path) .. ' >' .. quote(work .. '/validation.log') .. ' 2>&1'), '系统固件兼容性检查失败，未刷机')
 end
-local function upgrade_worker(input)
+local function prepare_upgrade(input)
     -- Re-fetch under the same task lock. A channel change needs a new user confirmation.
     local c, manifest, boot = fetch()
     need(input.version == manifest.version, '新版清单已变化，请重新检查并确认升级')
@@ -128,16 +131,12 @@ local function upgrade_worker(input)
     download(image.url, path, image.size, 1800)
     state('verifying', '正在校验镜像、分区布局与系统兼容性')
     verify_image(image)
-    -- Keep the image private and task lock held all the way into sysupgrade.
-    state('upgrading', '校验通过，正在升级并重启；请勿断电')
-    nixio.nanosleep(3)
     local option = input.keep and '' or '-n '
-    local ok = execute('/sbin/sysupgrade ' .. option .. quote(path) .. ' >' .. quote(work .. '/upgrade.log') .. ' 2>&1')
-    need(ok, 'sysupgrade 执行失败，请查看 /tmp/kokawu-upgrade/upgrade.log')
-    -- Successful sysupgrade normally kills this worker. If it returns, keep lock
-    -- during reboot rather than permit another upgrade request.
-    nixio.nanosleep(120)
-    error('升级命令已返回，但设备尚未重启；请检查系统日志', 0)
+    local cmd = '/sbin/sysupgrade ' .. option .. quote(path) .. ' >' .. quote(work .. '/upgrade.log') .. ' 2>&1'
+    state('upgrading', '校验通过，即将交给系统升级。请勿断电，重启后再核对版本')
+    nixio.nanosleep(3)
+    need(fs.mkdir(handoff, '700'), '无法保护升级镜像，未启动升级')
+    return cmd
 end
 function M.status()
     init()
@@ -145,6 +144,7 @@ function M.status()
     local s = load(work .. '/status.json') or {state = 'idle', message = '尚未检查新版', available = false}
     local ok, c = pcall(current)
     s.current = ok and c or nil
+    s.boot_id = (fs.readfile('/proc/sys/kernel/random/boot_id') or ''):match('%S+')
     if not ok then s.available, s.message = false, tostring(c) end
     local supported, boot = pcall(hardware)
     s.boot = supported and boot or nil
@@ -163,31 +163,38 @@ function M.start(action, input)
         need(input.version == cached.version, '版本已过期，请重新检查并确认')
     end
     acquire()
-    local ok, err = pcall(function()
+    local ok, pid = pcall(function()
         state('checking', action == 'check' and '正在检查新版' or '正在复核已确认版本', {available = false})
-        local pid = nixio.fork()
-        need(pid ~= nil, '无法启动后台更新任务')
-        if pid == 0 then
-            nixio.setsid()
-            local null = nixio.open('/dev/null', 'r+')
-            if not null then unlock(); os.exit(1) end
-            nixio.dup(null, nixio.stdin)
-            nixio.dup(null, nixio.stdout)
-            nixio.dup(null, nixio.stderr)
-            null:close()
-            fs.writefile(lock .. '/pid', tostring(nixio.getpid()))
-            local success, message = pcall(function()
-                if action == 'check' then check_worker() else upgrade_worker(input) end
-            end)
-            if not success then
-                pcall(state, 'error', tostring(message), {available = false})
-                fs.unlink(work .. '/firmware.img.gz')
-            end
-            unlock()
-            os.exit(success and 0 or 1)
-        end
+        return nixio.fork()
     end)
-    if not ok then unlock(); error(err, 0) end
-    return {accepted = true, message = '任务已启动'}
+    if not ok or not pid then
+        unlock()
+        error(ok and '无法启动后台更新任务' or pid, 0)
+    end
+    if pid ~= 0 then return {accepted = true, message = '任务已启动'} end
+
+    nixio.setsid()
+    local null = nixio.open('/dev/null', 'r+')
+    if not null then unlock(); os.exit(1) end
+    nixio.dup(null, nixio.stdin)
+    nixio.dup(null, nixio.stdout)
+    nixio.dup(null, nixio.stderr)
+    null:close()
+    fs.writefile(lock .. '/pid', tostring(nixio.getpid()))
+    local success, result = pcall(action == 'check' and check_worker or prepare_upgrade, input)
+    if success and action == 'upgrade' then
+        -- Irreversible ownership transfer. Even a nonzero return (e.g. ubus
+        -- disconnect) can precede a real flash. Never run worker cleanup here.
+        local rc = os.execute(result)
+        state('upgrading', '升级命令已返回，结果待重启后核对。请勿断电或重复升级；若长时间未重启，请检查 /tmp/kokawu-upgrade/upgrade.log',
+            {wait_status = rc})
+        os.exit(0)
+    end
+    if not success then
+        pcall(state, 'error', tostring(result), {available = false})
+        fs.unlink(work .. '/firmware.img.gz')
+    end
+    unlock()
+    os.exit(success and 0 or 1)
 end
 return M

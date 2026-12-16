@@ -35,6 +35,7 @@ jobs:
           python3 -m unittest discover -s tests/online-upgrade -p 'test_*.py' -v
           lua5.1 tests/online-upgrade/policy.lua
           lua5.1 tests/online-upgrade/backend.lua
+          node tests/online-upgrade/result.js
           node --check package/luci-app-kokawu-upgrade/htdocs/luci-static/resources/view/system/kokawu-upgrade.js
           shellcheck -S error scripts/kokawu-ensure-build.sh scripts/kokawu-smoke-http.sh scripts/kokawu-publish-release.sh package/luci-app-kokawu-upgrade/root/usr/libexec/kokawu-upgrade-layout package/luci-app-kokawu-upgrade/root/etc/uci-defaults/95-kokawu-upgrade
 
@@ -218,8 +219,8 @@ jobs:
           python3 scripts/kokawu-online-release.py manifest
           ls -lh artifacts
 
-      - name: Boot BIOS and EFI images and check real LuCI runtime
-        timeout-minutes: 20
+      - name: Check BIOS and EFI LuCI runtime and reflash disposable EFI VM
+        timeout-minutes: 30
         run: python3 scripts/kokawu-smoke-test.py
 
       - name: Upload runtime smoke logs

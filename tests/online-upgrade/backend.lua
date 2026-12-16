@@ -11,7 +11,11 @@ local lock='/tmp/kokawu-upgrade.lock'
 local function encode(t) serial=serial+1; local key='JSON:'..serial; objects[key]=copy(t); return key end
 local json={stringify=function(t) return encode(t) end,parse=function(s) return copy(objects[s]) end}
 local fs={}
-function fs.mkdir(path, mode) assert(mode == '700', 'mkdir requires octal mode string'); if dirs[path] then return nil end; dirs[path]={mtime=100}; return true end
+function fs.mkdir(path, mode)
+    assert(mode == '700', 'mkdir requires octal mode string')
+    if dirs[path] or (options.marker_fail and path==lock..'/handoff') then return nil end
+    dirs[path]={mtime=100}; return true
+end
 function fs.stat(path,key)
     local v
     if dirs[path] then v={type='dir',mtime=dirs[path].mtime,size=0}
@@ -55,7 +59,11 @@ os.execute=function(cmd)
         elseif options.image_fail then return 1
         else files[work..'/firmware.img.gz']='image' end
     elseif cmd:find('/usr/libexec/kokawu-upgrade-layout',1,true) and options.layout_fail then return 1
-    elseif cmd:find('/sbin/sysupgrade -T',1,true) and options.validation_fail then return 1
+    elseif cmd:find('/sbin/sysupgrade -T',1,true) then return options.validation_fail and 1 or 0
+    elseif cmd:find('/sbin/sysupgrade ',1,true) then
+        options.marked = dirs[lock..'/handoff'] ~= nil
+        if options.interrupted then error('worker interrupted') end
+        return options.wait_status or 0
     end
     return 0
 end
@@ -94,11 +102,33 @@ local function run(label,opts,action,request,expect_flash,expect_image)
     local final=json.parse(files[work..'/status.json'] or '') or {}
     assert(flash==expect_flash,label..': unexpected flash count '..flash..'; '..tostring(final.message))
     if expect_image~=nil then assert(image==expect_image,label..': unexpected image download') end
-    if not opts.locked then assert(not dirs[lock],label..': leaked lock after worker exit') end
+    local path = work..'/firmware.img.gz'
+    if expect_flash > 0 then
+        assert(options.marked, label..': no marker before sysupgrade')
+        assert(dirs[lock] and files[path], label..': destructive cleanup after handoff')
+        -- Neither the PID nor its process group survives the ubus disconnect.
+        files[lock..'/pid']=nil
+        for i=1,2 do
+            local s=service.status()
+            assert(s.state=='upgrading' and not s.available, label..': false outcome')
+            assert(not pcall(service.start,'check'), label..': check accepted after handoff')
+            assert(not pcall(service.start,'upgrade',request), label..': second upgrade accepted')
+            assert(dirs[lock] and files[path], label..': status reaped pending upgrade')
+        end
+        dirs[lock],dirs[lock..'/handoff'],files[path],files[work..'/status.json']=nil,nil,nil,nil
+        files['/rom/etc/kokawu-release.json']=encode(latest)
+        assert(service.status().current.build_id==latest.build_id)
+    elseif not opts.locked then
+        assert(not dirs[lock] and not files[path],label..': leaked preflight lock or image')
+    end
     count=count+1
 end
 local request={version=latest.version,keep=true}
 run('check only never downloads firmware',{},'check',nil,0,0)
+run('ubus disconnect after dispatch',{wait_status=246*256},'upgrade',request,1,1)
+run('worker interrupted after dispatch',{interrupted=true},'upgrade',request,1,1)
+run('unknown exit after dispatch',{wait_status=256},'upgrade',request,1,1)
+run('cannot mark handoff',{marker_fail=true},'upgrade',request,0,1)
 run('happy path preserves config',{},'upgrade',request,1,1)
 run('explicit reset uses -n',{},'upgrade',{version=latest.version,keep=false},1,1)
 for _,fault in ipairs({'network_fail','image_fail','bad_hash','bad_size','layout_fail','validation_fail','disk_full','low_memory',
